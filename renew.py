@@ -1713,6 +1713,7 @@ async def process_account(account: dict, captcha_solver) -> dict:
     name = account["name"]
     server_ids = account["server_ids"]
     account_line = f"{mask(email)} ({name})"
+    slug = f"{_safe_slug(name)}_{hashlib.md5(email.encode()).hexdigest()[:6]}"
     stats = {"renewals": 0, "skipped": 0, "failures": 0, "starts": 0}
 
     renewer = ACLCloudsRenewer(email, password, captcha_solver=captcha_solver)
@@ -1726,7 +1727,7 @@ async def process_account(account: dict, captcha_solver) -> dict:
             log(f"[MAIN] Cookie login failed, performing full login for {account_line}")
             if not await renewer.login():
                 error(f"Login failed: {mask(email)}")
-                await save_screenshot(f"login_failed_{_safe_slug(name)}", renewer.page)
+                await save_screenshot(f"login_failed_{slug}", renewer.page)
                 await send_telegram(
                     f"[FAIL] Login failed\n\n"
                     f"Account: {account_line}\n\n"
@@ -1840,7 +1841,7 @@ async def process_account(account: dict, captcha_solver) -> dict:
 
     except Exception as e:
         error(f"Fatal error [{name}]: {e}")
-        await save_screenshot(f"fatal_error_{_safe_slug(name)}", renewer.page)
+        await save_screenshot(f"fatal_error_{slug}", renewer.page)
         await send_telegram(f"[ERROR] Fatal [{account_line}]: {e}\n\n{SIGNATURE}")
         stats["failures"] += 1
 
