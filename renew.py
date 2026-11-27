@@ -444,13 +444,13 @@ class CaptchaSolver:
 # ACLCloudsRenewer 主类
 # ============================================================
 class ACLCloudsRenewer:
-    def __init__(self, email: str, password: str):
+    def __init__(self, email: str, password: str, captcha_solver=None):
         self.email = email
         self.password = password
         self.browser = None
         self.context = None
         self.page = None
-        self.captcha_solver = CaptchaSolver()
+        self.captcha_solver = captcha_solver or CaptchaSolver()
         self.logged_in = False
         self.pw = None
         self.server_ids = []
@@ -1623,28 +1623,99 @@ class ACLCloudsRenewer:
 # ============================================================
 # 主流程
 # ============================================================
-async def main():
-    print("=" * 60)
-    print("  ACLClouds Auto Renewal (Playwright)")
-    print("=" * 60)
-    os.makedirs(DEBUG_DIR, exist_ok=True)
+# ============================================================
+# 多账号配置
+# ============================================================
+def _normalize_server_ids(value) -> list:
+    if isinstance(value, str):
+        raw = value.split(",")
+    elif isinstance(value, (list, tuple)):
+        raw = value
+    else:
+        return []
+    result = []
+    for item in raw:
+        sid = str(item).strip()
+        if sid and sid not in result:
+            result.append(sid)
+    return result
 
-    if not EMAIL or not PASSWORD:
-        error("ACL_EMAIL or ACL_PASSWORD not set")
-        print("Usage:")
-        print("  set ACL_EMAIL=your@email.com")
-        print("  set ACL_PASSWORD=your_password")
-        print("  set ACL_SERVER_ID=your_server_id")
-        sys.exit(1)
 
-    if not SERVER_ID:
-        error("ACL_SERVER_ID not set")
-        sys.exit(1)
+def _safe_slug(text: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", (text or "").strip())
+    return slug[:40] or "account"
 
-    server_ids = [s.strip() for s in SERVER_ID.split(",") if s.strip()]
-    log(f"Account: {mask(EMAIL)} | Servers: {len(server_ids)} | Threshold: {RENEW_THRESHOLD_HOURS}h")
 
-    renewer = ACLCloudsRenewer(EMAIL, PASSWORD)
+def load_accounts() -> list:
+    """读取多账号配置。
+
+    优先 ACL_ACCOUNTS（JSON 数组）；未设置时回退到旧的单账号环境变量。
+    JSON 元素格式：
+      {"name": "可选", "email": "...", "password": "...",
+       "server_ids": ["uuid1", "uuid2"]}
+    """
+    raw = (os.environ.get("ACL_ACCOUNTS") or os.environ.get("ACL_ACCOUNTS_JSON") or "").strip()
+    if raw:
+        try:
+            data = json.loads(raw)
+        except Exception as e:
+            error(f"ACL_ACCOUNTS JSON parse error: {e}")
+            return []
+        if isinstance(data, dict) and isinstance(data.get("accounts"), list):
+            data = data["accounts"]
+        elif isinstance(data, dict):
+            data = [data]
+        if not isinstance(data, list):
+            error("ACL_ACCOUNTS must be a JSON array or a single object")
+            return []
+
+        accounts = []
+        for idx, item in enumerate(data, 1):
+            if not isinstance(item, dict):
+                error(f"Account #{idx}: not a JSON object, skipped")
+                continue
+            email = str(item.get("email") or item.get("ACL_EMAIL") or "").strip()
+            password = str(item.get("password") or item.get("ACL_PASSWORD") or "")
+            name = str(item.get("name") or f"account{idx}").strip()
+            server_ids = _normalize_server_ids(
+                item.get("server_ids") or item.get("server_id") or item.get("ACL_SERVER_ID")
+            )
+            if not email or not password:
+                error(f"Account #{idx} ({name}): missing email/password, skipped")
+                continue
+            if not server_ids:
+                error(f"Account #{idx} ({mask(email)}): missing server_ids, skipped")
+                continue
+            accounts.append({
+                "name": name,
+                "email": email,
+                "password": password,
+                "server_ids": server_ids,
+            })
+        return accounts
+
+    email = EMAIL.strip()
+    password = PASSWORD
+    server_ids = _normalize_server_ids(SERVER_ID)
+    if email and password and server_ids:
+        return [{
+            "name": "default",
+            "email": email,
+            "password": password,
+            "server_ids": server_ids,
+        }]
+    return []
+
+
+async def process_account(account: dict, captcha_solver) -> dict:
+    email = account["email"]
+    password = account["password"]
+    name = account["name"]
+    server_ids = account["server_ids"]
+    account_line = f"{mask(email)} ({name})"
+    stats = {"renewals": 0, "skipped": 0, "failures": 0, "starts": 0}
+
+    renewer = ACLCloudsRenewer(email, password, captcha_solver=captcha_solver)
     renewer.server_ids = server_ids
 
     try:
@@ -1652,17 +1723,21 @@ async def main():
 
         cookie_ok = await renewer.restore_cookies()
         if not cookie_ok:
-            log("[MAIN] Cookie login failed, performing full login")
+            log(f"[MAIN] Cookie login failed, performing full login for {account_line}")
             if not await renewer.login():
-                error(f"Login failed: {mask(EMAIL)}")
-                await save_screenshot("login_failed", renewer.page)
-                await send_telegram(f"[FAIL] Login failed\n\nAccount: {mask(EMAIL)}\n\n{SIGNATURE}")
-                await renewer.close_browser()
-                sys.exit(1)
+                error(f"Login failed: {mask(email)}")
+                await save_screenshot(f"login_failed_{_safe_slug(name)}", renewer.page)
+                await send_telegram(
+                    f"[FAIL] Login failed\n\n"
+                    f"Account: {account_line}\n\n"
+                    f"{SIGNATURE}"
+                )
+                stats["failures"] += 1
+                return stats
 
         await send_telegram(
             f"[START] ACLClouds Renewal\n\n"
-            f"Account: {mask(EMAIL)}\n"
+            f"Account: {account_line}\n"
             f"Servers: {len(server_ids)}\n"
             f"Threshold: {RENEW_THRESHOLD_HOURS}h\n\n"
             f"{SIGNATURE}"
@@ -1670,15 +1745,15 @@ async def main():
 
         for sid in server_ids:
             log(f"\n{'='*40}")
-            log(f"Processing server: {sid}")
+            log(f"Processing server: {sid} ({account_line})")
 
             status = await renewer.get_server_status(sid)
             if status["error"]:
                 log(f"[MAIN] Status check error: {status['error']}")
-                STATS["failures"] += 1
+                stats["failures"] += 1
                 await send_telegram(
                     f"[FAIL] Status check error\n\n"
-                    f"Account: {mask(EMAIL)}\n"
+                    f"Account: {account_line}\n"
                     f"Server: {sid}\n"
                     f"Error: {status['error']}\n\n"
                     f"{SIGNATURE}"
@@ -1691,20 +1766,20 @@ async def main():
                 log(f"[MAIN] Server {sid} is offline, starting...")
                 start_result = await renewer.start_server(sid)
                 if start_result == "started":
-                    STATS["starts"] += 1
+                    stats["starts"] += 1
                     await send_telegram(
                         f"[START] Server started\n\n"
-                        f"Account: {mask(EMAIL)}\n"
+                        f"Account: {account_line}\n"
                         f"Server: {sid}\n\n"
                         f"{SIGNATURE}"
                     )
                 elif start_result == "unavailable":
                     log(f"[MAIN] Server {sid} start unavailable, continuing...")
                 else:
-                    STATS["failures"] += 1
+                    stats["failures"] += 1
                     await send_telegram(
                         f"[FAIL] Start server failed\n\n"
-                        f"Account: {mask(EMAIL)}\n"
+                        f"Account: {account_line}\n"
                         f"Server: {sid}\n\n"
                         f"{SIGNATURE}"
                     )
@@ -1722,25 +1797,25 @@ async def main():
                         await asyncio.sleep(5 * attempt)
 
                 if renew_result["success"]:
-                    STATS["renewals"] += 1
+                    stats["renewals"] += 1
                     await send_telegram(
                         f"[OK] Renewal successful\n\n"
-                        f"Account: {mask(EMAIL)}\n"
+                        f"Account: {account_line}\n"
                         f"Server: {sid}\n"
                         f"New remaining: {renew_result['new_remaining']}\n\n"
                         f"{SIGNATURE}"
                     )
                 else:
-                    STATS["failures"] += 1
+                    stats["failures"] += 1
                     await send_telegram(
                         f"[FAIL] Renewal failed\n\n"
-                        f"Account: {mask(EMAIL)}\n"
+                        f"Account: {account_line}\n"
                         f"Server: {sid}\n"
                         f"Reason: {renew_result['message']}\n\n"
                         f"{SIGNATURE}"
                     )
             elif status["remaining_hours"] >= 0:
-                STATS["skipped"] += 1
+                stats["skipped"] += 1
                 log(f"[MAIN] Server {sid} skipped ({fmt_hours(status['remaining_hours'])} remaining)")
             else:
                 log(f"[MAIN] Server {sid} remaining time unknown, attempting renewal anyway")
@@ -1753,30 +1828,70 @@ async def main():
                         await asyncio.sleep(5 * attempt)
 
                 if renew_result["success"]:
-                    STATS["renewals"] += 1
+                    stats["renewals"] += 1
                 elif "No visible Renew button" in renew_result.get("message", "") and status["is_online"]:
-                    # 服务器在线但找不到续期入口 = 暂无需续期（21:32 误报教训：
-                    # 真正过期的服务器能解析出 0h 而不会走此分支）
-                    STATS["skipped"] += 1
+                    # 服务器在线但找不到续期入口 = 暂无需续期
+                    stats["skipped"] += 1
                     log(f"[MAIN] Server {sid} online with no Renew entry, treat as skipped (not failure)")
                 else:
-                    STATS["failures"] += 1
+                    stats["failures"] += 1
 
             await asyncio.sleep(random.uniform(1, 3))
 
     except Exception as e:
-        error(f"Fatal error: {e}")
-        await save_screenshot("fatal_error", renewer.page)
-        await send_telegram(f"[ERROR] Fatal: {e}\n\n{SIGNATURE}")
-        STATS["failures"] += 1
+        error(f"Fatal error [{name}]: {e}")
+        await save_screenshot(f"fatal_error_{_safe_slug(name)}", renewer.page)
+        await send_telegram(f"[ERROR] Fatal [{account_line}]: {e}\n\n{SIGNATURE}")
+        stats["failures"] += 1
 
     finally:
-        await renewer.close_browser()
+        try:
+            await renewer.close_browser()
+        except Exception as e:
+            log(f"[MAIN] close browser skip [{name}]: {e}")
+
+    return stats
+
+
+async def main():
+    print("=" * 60)
+    print("  ACLClouds Auto Renewal (Playwright)")
+    print("=" * 60)
+    os.makedirs(DEBUG_DIR, exist_ok=True)
+
+    accounts = load_accounts()
+    if not accounts:
+        error("No valid account configured")
+        print("Usage:")
+        print('  ACL_ACCOUNTS=\'[{"email":"a@x.com","password":"***","server_ids":["uuid"]}]\'')
+        print("  or legacy ACL_EMAIL / ACL_PASSWORD / ACL_SERVER_ID")
+        sys.exit(1)
+
+    log(f"Accounts: {len(accounts)} | Threshold: {RENEW_THRESHOLD_HOURS}h")
+    captcha_solver = CaptchaSolver()
+
+    for idx, account in enumerate(accounts, 1):
+        log(f"\n{'#'*60}")
+        log(
+            f"[MAIN] Account {idx}/{len(accounts)}: {account['name']} / "
+            f"{mask(account['email'])} | Servers: {len(account['server_ids'])}"
+        )
+        account_stats = await process_account(account, captcha_solver)
+        for key in STATS:
+            STATS[key] += account_stats.get(key, 0)
+        log(
+            f"[MAIN] Account {account['name']} done: "
+            f"renewals={account_stats['renewals']} skipped={account_stats['skipped']} "
+            f"failed={account_stats['failures']} started={account_stats['starts']}"
+        )
+        if idx < len(accounts):
+            await asyncio.sleep(random.uniform(4, 8))
 
     print()
     print("=" * 60)
     print("  Statistics")
     print("=" * 60)
+    print(f"  Accounts:  {len(accounts)}")
     print(f"  Renewals:  {STATS['renewals']}")
     print(f"  Skipped:   {STATS['skipped']}")
     print(f"  Failed:    {STATS['failures']}")
@@ -1785,6 +1900,7 @@ async def main():
 
     await send_telegram(
         f"[DONE] ACLClouds Renewal\n\n"
+        f"Accounts: {len(accounts)}\n"
         f"Renewals: {STATS['renewals']}\n"
         f"Skipped: {STATS['skipped']}\n"
         f"Failed: {STATS['failures']}\n"
