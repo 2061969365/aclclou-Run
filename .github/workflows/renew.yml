@@ -62,6 +62,7 @@ jobs:
       - name: Run renewal script
         env:
           ACL_ACCOUNTS: ${{ secrets.ACL_ACCOUNTS }}
+          ACL_EXTRA_ACCOUNTS: ${{ secrets.ACL_EXTRA_ACCOUNTS }}
           ACL_EMAIL: ${{ secrets.ACL_EMAIL }}
           ACL_PASSWORD: ${{ secrets.ACL_PASSWORD }}
           ACL_SERVER_ID: ${{ secrets.ACL_SERVER_ID }}

@@ -1646,65 +1646,77 @@ def _safe_slug(text: str) -> str:
     return slug[:40] or "account"
 
 
-def load_accounts() -> list:
-    """读取多账号配置。
+def _parse_accounts_json(raw: str, source: str = "ACL_ACCOUNTS") -> list:
+    try:
+        data = json.loads(raw)
+    except Exception as e:
+        error(f"{source} JSON parse error: {e}")
+        return []
+    if isinstance(data, dict) and isinstance(data.get("accounts"), list):
+        data = data["accounts"]
+    elif isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list):
+        error(f"{source} must be a JSON array or a single object")
+        return []
 
-    优先 ACL_ACCOUNTS（JSON 数组）；未设置时回退到旧的单账号环境变量。
+    accounts = []
+    for idx, item in enumerate(data, 1):
+        if not isinstance(item, dict):
+            error(f"{source} account #{idx}: not a JSON object, skipped")
+            continue
+        email = str(item.get("email") or item.get("ACL_EMAIL") or "").strip()
+        password = str(item.get("password") or item.get("ACL_PASSWORD") or "")
+        name = str(item.get("name") or f"account{idx}").strip()
+        server_ids = _normalize_server_ids(
+            item.get("server_ids") or item.get("server_id") or item.get("ACL_SERVER_ID")
+        )
+        if not email or not password:
+            error(f"{source} account #{idx} ({name}): missing email/password, skipped")
+            continue
+        if not server_ids:
+            error(f"{source} account #{idx} ({mask(email)}): missing server_ids, skipped")
+            continue
+        accounts.append({
+            "name": name,
+            "email": email,
+            "password": password,
+            "server_ids": server_ids,
+        })
+    return accounts
+
+
+def load_accounts() -> list:
+    """读取账号配置。
+
+    优先级：
+      1. ACL_ACCOUNTS（JSON）完全接管；
+      2. 否则使用旧单账号变量 ACL_EMAIL/ACL_PASSWORD/ACL_SERVER_ID；
+      3. 再追加 ACL_EXTRA_ACCOUNTS（JSON 数组）中的额外账号。
     JSON 元素格式：
       {"name": "可选", "email": "...", "password": "...",
        "server_ids": ["uuid1", "uuid2"]}
     """
     raw = (os.environ.get("ACL_ACCOUNTS") or os.environ.get("ACL_ACCOUNTS_JSON") or "").strip()
     if raw:
-        try:
-            data = json.loads(raw)
-        except Exception as e:
-            error(f"ACL_ACCOUNTS JSON parse error: {e}")
-            return []
-        if isinstance(data, dict) and isinstance(data.get("accounts"), list):
-            data = data["accounts"]
-        elif isinstance(data, dict):
-            data = [data]
-        if not isinstance(data, list):
-            error("ACL_ACCOUNTS must be a JSON array or a single object")
-            return []
+        return _parse_accounts_json(raw, "ACL_ACCOUNTS")
 
-        accounts = []
-        for idx, item in enumerate(data, 1):
-            if not isinstance(item, dict):
-                error(f"Account #{idx}: not a JSON object, skipped")
-                continue
-            email = str(item.get("email") or item.get("ACL_EMAIL") or "").strip()
-            password = str(item.get("password") or item.get("ACL_PASSWORD") or "")
-            name = str(item.get("name") or f"account{idx}").strip()
-            server_ids = _normalize_server_ids(
-                item.get("server_ids") or item.get("server_id") or item.get("ACL_SERVER_ID")
-            )
-            if not email or not password:
-                error(f"Account #{idx} ({name}): missing email/password, skipped")
-                continue
-            if not server_ids:
-                error(f"Account #{idx} ({mask(email)}): missing server_ids, skipped")
-                continue
-            accounts.append({
-                "name": name,
-                "email": email,
-                "password": password,
-                "server_ids": server_ids,
-            })
-        return accounts
-
+    accounts = []
     email = EMAIL.strip()
     password = PASSWORD
     server_ids = _normalize_server_ids(SERVER_ID)
     if email and password and server_ids:
-        return [{
+        accounts.append({
             "name": "default",
             "email": email,
             "password": password,
             "server_ids": server_ids,
-        }]
-    return []
+        })
+
+    extra_raw = (os.environ.get("ACL_EXTRA_ACCOUNTS") or "").strip()
+    if extra_raw:
+        accounts.extend(_parse_accounts_json(extra_raw, "ACL_EXTRA_ACCOUNTS"))
+    return accounts
 
 
 async def process_account(account: dict, captcha_solver) -> dict:

@@ -33,8 +33,12 @@ ACLClouds 免费服务器自动续期（GitHub Actions + Playwright）。
 
 - `name` 可选，仅用于日志和 Telegram 区分。
 - `server_ids` 可以是数组，也可以是英文逗号分隔的字符串；单服务器也可用 `server_id`。
-- 设置 `ACL_ACCOUNTS` 后，旧的 `ACL_EMAIL` / `ACL_PASSWORD` / `ACL_SERVER_ID` 不再生效。
+- 设置 `ACL_ACCOUNTS` 后，旧的 `ACL_EMAIL` / `ACL_PASSWORD` / `ACL_SERVER_ID` 和 `ACL_EXTRA_ACCOUNTS` 都不再生效。
 - 账号按顺序执行；某个账号登录失败不会影响后续账号，最终只要有一个失败，工作流就标记为失败。
+
+### 保留现有单账号，只追加账号
+
+不想迁移原有 `ACL_EMAIL` / `ACL_PASSWORD` / `ACL_SERVER_ID` 时，只需新增 `ACL_EXTRA_ACCOUNTS` Secret，值同样是上面的 JSON 数组。脚本会先运行原有单账号，再依次运行追加账号。
 
 ## Telegram（可选）
 
