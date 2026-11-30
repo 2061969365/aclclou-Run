@@ -644,8 +644,13 @@ class ACLCloudsRenewer:
                 page_content = await self.page.content()
                 log(f"[LOGIN] Still on login page, size={len(page_content)}")
 
-                if "incorrect" in page_content.lower() or "invalid" in page_content.lower():
-                    if "password" in page_content.lower():
+                content_lower = page_content.lower()
+                if "no account matching" in content_lower or "credentials could be found" in content_lower:
+                    log("[LOGIN] ACLClouds rejected credentials (no matching account), stop retrying")
+                    break
+
+                if "incorrect" in content_lower or "invalid" in content_lower:
+                    if "password" in content_lower:
                         log(f"[LOGIN] Password error, retrying...")
                         await asyncio.sleep(random.uniform(1, 2))
                         continue
