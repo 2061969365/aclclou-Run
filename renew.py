@@ -208,7 +208,7 @@ class CaptchaSolver:
             '.captcha[data-state="done"]',
             ".auth-captcha-box.verified",
             'text="Verified"',
-            "text=You're human",
+            "text=/^You're human$/i",
             'text="Vérifié"',
         ]:
             try:
@@ -598,7 +598,22 @@ class ACLCloudsRenewer:
                     log("[LOGIN] Login button not found")
                     continue
 
-                await login_btn.first.click()
+                # Cap 通过后前端 token 可能晚几百毫秒，Sign in 会短暂 disabled
+                btn_enabled = False
+                try:
+                    for _ in range(20):
+                        if await login_btn.first.is_enabled():
+                            btn_enabled = True
+                            break
+                        await asyncio.sleep(0.5)
+                except Exception:
+                    pass
+                if not btn_enabled:
+                    log("[LOGIN] Sign in still disabled after Cap, retrying...")
+                    await save_screenshot(f"login_disabled_{self.email.split('@')[0]}_{attempt}", self.page)
+                    continue
+
+                await login_btn.first.click(timeout=15000)
 
                 try:
                     await self.page.wait_for_function(
