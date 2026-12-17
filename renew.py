@@ -229,8 +229,8 @@ class CaptchaSolver:
 
         cap = await self._find_cap_checkbox(page)
         if cap is None:
-            log("[CAPTCHA] No checkbox found")
-            return False
+            log("[CAPTCHA] No visible Cap checkbox, assume none/invisible and continue")
+            return True
 
         # 人性化点击：行级元素很宽时点左侧框体位置
         try:
@@ -678,91 +678,113 @@ class ACLCloudsRenewer:
             "remaining_hours": -1,
             "is_online": False,
             "error": None,
+            "renewable": None,
+            "renew_note": "",
         }
 
         try:
-            url = f"{BASE_URL}/server/{server_id}"
-            await self.page.goto(url, wait_until="domcontentloaded", timeout=30000)
-            await asyncio.sleep(2)
-
-            time_text = ""
-            for selector in [
-                "text=Time remaining",
-                "text=Temps restant",
-                ".time-remaining",
-                "[class*=time]",
-                "[class*=countdown]",
-                "[class*=expiry]",
-                "text=Remaining",
-                "text=Expires in",
-                "text=Expires",
-                "text=到期",
-            ]:
-                elem = self.page.locator(selector)
-                if await elem.count() > 0:
-                    try:
-                        time_text = await elem.first.inner_text()
-                    except Exception:
-                        continue
-                    # 必须含数字才接受：排除 "EXPIRY" 表头等误匹配（21:32 误报教训）
-                    if time_text and time_text.strip() and re.search(r"\d", time_text):
-                        break
-                    time_text = ""
-
-            if time_text:
-                log(f"[STATUS] Raw time text: '{time_text}'")
-                hours = self._parse_remaining_hours(time_text)
-                result["remaining_hours"] = hours
-
-            # ── Fallback: dashboard/projects 兜底（官网改版后 /server 页可能取不到时间）──
-            # 截图证据：/server 解析为 Expired(-1)，但 dashboard 显示 Expires in 14h / Active
-            if result["remaining_hours"] < 0:
-                try:
-                    await self.page.goto(f"{BASE_URL}/dashboard/projects", wait_until="domcontentloaded", timeout=30000)
-                    await asyncio.sleep(2)
-                    dash_text = ""
-                    for selector in [
-                        "text=Expires in",
-                        "text=Time remaining",
-                        "text=Remaining",
-                    ]:
-                        elem = self.page.locator(selector)
-                        if await elem.count() > 0:
-                            try:
-                                dash_text = await elem.first.inner_text()
-                            except Exception:
-                                continue
-                            if dash_text and dash_text.strip() and re.search(r"\d", dash_text):
-                                break
-                            dash_text = ""
-                    if dash_text:
-                        log(f"[STATUS] Dashboard fallback raw: '{dash_text}'")
-                        hours = self._parse_remaining_hours(dash_text)
+            # ── 1) Dashboard 服务卡（权威）：到期倒计时 + 是否已进入续期窗口 ──
+            try:
+                await self.page.goto(f"{BASE_URL}/dashboard/projects", wait_until="domcontentloaded", timeout=30000)
+                await asyncio.sleep(2)
+                card = self.page.locator(f'[data-service-id*="{server_id}"]')
+                if await card.count() == 0:
+                    manage = self.page.locator(f'a[href*="/hosting/{server_id}"]')
+                    if await manage.count() > 0:
+                        card = manage.first.locator("xpath=ancestor::li[1]")
+                if await card.count() > 0:
+                    card = card.first
+                    count_el = card.locator(".hp-renew-count, [class*=renew-count]")
+                    if await count_el.count() > 0:
+                        count_text = (await count_el.first.inner_text()).strip()
+                        log(f"[STATUS] Dashboard countdown: '{count_text}'")
+                        hours = self._parse_remaining_hours(count_text)
                         if hours >= 0:
                             result["remaining_hours"] = hours
-                    # Expiry 日期兜底：全局搜所有 MM/DD/YYYY，取最晚的未来日期
-                    # （旧正则要求日期紧跟 Expiry 关键字，会被 UUID 中的数字截断而失败）
-                    if result["remaining_hours"] < 0:
+
+                    card_text = ""
+                    try:
+                        card_text = (await card.inner_text()).strip()
+                    except Exception:
+                        pass
+                    card_lower = re.sub(r"\s+", " ", card_text).lower()
+
+                    can_renew = False
+                    action_els = card.locator("[data-renew-action], button, a")
+                    for i in range(min(await action_els.count(), 40)):
+                        el = action_els.nth(i)
                         try:
-                            body = await self.page.content()
-                            from datetime import datetime as _dt
-                            now = _dt.utcnow()
-                            best = None
-                            for m in re.finditer(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b", body):
-                                try:
-                                    exp = _dt(int(m.group(3)), int(m.group(1)), int(m.group(2)))
-                                except ValueError:
-                                    continue
-                                delta_h = (exp - now).total_seconds() / 3600
-                                if delta_h > -72 and (best is None or delta_h > best[0]):
-                                    best = (delta_h, m.group(0))
-                            if best is not None:
-                                result["remaining_hours"] = max(best[0], 0.0)
-                                log(f"[STATUS] Parsed expiry date {best[1]} -> {result['remaining_hours']:.1f}h")
-                        except Exception as e2:
-                            log(f"[STATUS] Expiry date parse skip: {e2}")
-                except Exception as e1:
-                    log(f"[STATUS] Dashboard fallback skip: {e1}")
+                            if not await el.is_visible():
+                                continue
+                            label = re.sub(r"\s+", " ", (await el.inner_text() or "")).strip()
+                            action = (await el.get_attribute("data-renew-action") or "").lower()
+                            disabled = bool(await el.evaluate(
+                                "e => !!e.disabled || e.getAttribute('aria-disabled') === 'true'"
+                            ))
+                            is_action = action in ("renew", "renew_now", "available", "open")
+                            if (is_action or self._is_renew_action_label(label)) and not disabled:
+                                can_renew = True
+                                log(
+                                    f"[STATUS] Dashboard renew action: label='{label[:60]}' "
+                                    f"data-renew-action='{action}'"
+                                )
+                                break
+                        except Exception:
+                            continue
+
+                    renewable_attr = ""
+                    hp = card.locator(".hp-renew")
+                    if await hp.count() > 0:
+                        try:
+                            renewable_attr = (await hp.first.get_attribute("data-renewal") or "").lower()
+                        except Exception:
+                            pass
+
+                    not_yet_note = ""
+                    m = re.search(r"renewable\s+from\s+([^\n]+)", card_text, re.I)
+                    if m:
+                        not_yet_note = f"Renewable from {m.group(1).strip()}"
+                    elif "renewal will be available" in card_lower:
+                        not_yet_note = "Renewal will be available later"
+
+                    if can_renew:
+                        result["renewable"] = True
+                        result["renew_note"] = "Renew button available"
+                    elif not_yet_note or renewable_attr == "opens":
+                        result["renewable"] = False
+                        result["renew_note"] = not_yet_note or f"data-renewal={renewable_attr}"
+                    log(
+                        f"[STATUS] Dashboard card: remaining={fmt_hours(result['remaining_hours'])}, "
+                        f"renewable={result['renewable']}, note={result['renew_note']!r}"
+                    )
+            except Exception as e_dash:
+                log(f"[STATUS] Dashboard card skip: {e_dash}")
+
+            # ── 2) /server 页：在线状态 + 兜底倒计时（仅用精确倒计时节点）──
+            try:
+                await self.page.goto(f"{BASE_URL}/server/{server_id}", wait_until="domcontentloaded", timeout=30000)
+                await asyncio.sleep(2)
+            except Exception as e_page:
+                log(f"[STATUS] Server page load skip: {e_page}")
+
+            if result["remaining_hours"] < 0:
+                for selector in [
+                    ".srv-hp-countdown",
+                    "[class*=srv-hp-countdown]",
+                    "[class*=countdown]",
+                ]:
+                    elem = self.page.locator(selector)
+                    if await elem.count() > 0:
+                        try:
+                            time_text = (await elem.first.inner_text()).strip()
+                        except Exception:
+                            continue
+                        if time_text and re.search(r"\d", time_text):
+                            log(f"[STATUS] Server page countdown: '{time_text}'")
+                            hours = self._parse_remaining_hours(time_text)
+                            if hours >= 0:
+                                result["remaining_hours"] = hours
+                                break
 
             power_status = None
             online_indicators = [
@@ -821,10 +843,10 @@ class ACLCloudsRenewer:
         text = text.strip().lower()
 
         patterns = [
-            (r"(\d+)\s*h(?:ours?)?\b", 1),
-            (r"(\d+)\s*m(?:in(?:utes?)?)?\b", 1/60),
-            (r"(\d+)\s*d(?:ays?)?\b", 24),
-            (r"(\d+)\s*s(?:ec(?:onds?)?)?\b", 1/3600),
+            (r"(\d+)\s*(?:h|heures?|hours?)\b", 1),
+            (r"(\d+)\s*(?:min(?:utes?)?|m)\b", 1/60),
+            (r"(\d+)\s*(?:days?|jours?|d|j)\b", 24),
+            (r"(\d+)\s*(?:sec(?:ondes?)?|seconds?|s)\b", 1/3600),
         ]
 
         total_hours = 0.0
@@ -1281,7 +1303,7 @@ class ACLCloudsRenewer:
         if t.startswith("my renew") or t.startswith("mes renouvel"):
             return False
         # Renewals 0 / Renewal (2) / Renewal will be available ... 都是 Tab 或提示
-        if t.startswith("renewal"):
+        if t.startswith("renewal") or t.startswith("renewable"):
             return False
         if t.startswith("renew") or t.startswith("extend") or t.startswith("prolong"):
             return True
@@ -1306,6 +1328,11 @@ class ACLCloudsRenewer:
                     continue
                 if not await b.is_visible():
                     continue
+                try:
+                    if await b.is_disabled():
+                        continue
+                except Exception:
+                    pass
                 try:
                     t = (await b.inner_text()).strip()
                 except Exception:
@@ -1408,6 +1435,7 @@ class ACLCloudsRenewer:
     async def renew_server(self, server_id: str, old_remaining_hours: float = -1) -> dict:
         result = {
             "success": False,
+            "skipped": False,
             "server_id": server_id,
             "old_remaining": fmt_hours(old_remaining_hours) if old_remaining_hours >= 0 else "unknown",
             "new_remaining": "",
@@ -1434,12 +1462,16 @@ class ACLCloudsRenewer:
             }""")
             await asyncio.sleep(2)
 
-            renewal_unavailable = self.page.locator("text=/Renewal will be available/i")
+            renewal_unavailable = self.page.locator(
+                "text=/Renewal will be available|Renewable from/i"
+            )
             if await renewal_unavailable.count() > 0:
-                log(f"[RENEW] Renewal not yet available for server {server_id} (within 48h threshold)")
-                result["success"] = True
-                result["message"] = "Renewal not yet available (within window)"
-                return result
+                visible_pre = await self._find_visible_renew_buttons()
+                if not visible_pre:
+                    log(f"[RENEW] Renewal not yet available for server {server_id}")
+                    result["skipped"] = True
+                    result["message"] = "Renewal not yet available (not in renewal window)"
+                    return result
 
             clicked = False
 
@@ -1550,6 +1582,11 @@ class ACLCloudsRenewer:
                     log(f"[RENEW] server page skip: {e}")
 
             if not clicked:
+                if await self.page.locator("text=/Renewable from|Renewal will be available/i").count() > 0:
+                    result["skipped"] = True
+                    result["message"] = "Renewal not yet available (no Renew entry)"
+                    log(f"[RENEW] {result['message']} for {server_id}")
+                    return result
                 result["message"] = "No visible Renew button found (list/My renewals/detail/server all tried)"
                 log(f"[RENEW] {result['message']} for {server_id}")
                 await save_screenshot(f"renew_error_{server_id}", self.page)
@@ -1793,7 +1830,10 @@ async def process_account(account: dict, captcha_solver) -> dict:
                 )
                 continue
 
-            log(f"[MAIN] Server {sid}: remaining={fmt_hours(status['remaining_hours'])}, online={status['is_online']}")
+            log(
+                f"[MAIN] Server {sid}: remaining={fmt_hours(status['remaining_hours'])}, "
+                f"online={status['is_online']}, renewable={status.get('renewable')}"
+            )
 
             if not status["is_online"]:
                 log(f"[MAIN] Server {sid} is offline, starting...")
@@ -1818,12 +1858,32 @@ async def process_account(account: dict, captcha_solver) -> dict:
                     )
 
             MAX_RENEW_RETRY = 3
+            renewable = status.get("renewable")
+            should_try = (
+                renewable is True
+                or (
+                    renewable is None
+                    and (
+                        status["remaining_hours"] < 0
+                        or status["remaining_hours"] <= RENEW_THRESHOLD_HOURS
+                    )
+                )
+            )
 
-            if status["remaining_hours"] >= 0 and status["remaining_hours"] <= RENEW_THRESHOLD_HOURS:
-                log(f"[MAIN] Server {sid} needs renewal ({fmt_hours(status['remaining_hours'])} remaining)")
+            if renewable is False:
+                stats["skipped"] += 1
+                log(
+                    f"[MAIN] Server {sid} skipped (not in renewal window: "
+                    f"{status.get('renew_note') or 'Renewable later'})"
+                )
+            elif should_try:
+                log(
+                    f"[MAIN] Server {sid} renewal due/available "
+                    f"(remaining={fmt_hours(status['remaining_hours'])}, renewable={renewable})"
+                )
                 for attempt in range(1, MAX_RENEW_RETRY + 1):
                     renew_result = await renewer.renew_server(sid, old_remaining_hours=status["remaining_hours"])
-                    if renew_result["success"]:
+                    if renew_result["success"] or renew_result.get("skipped"):
                         break
                     if attempt < MAX_RENEW_RETRY:
                         log(f"[MAIN] Renew retry {attempt}/{MAX_RENEW_RETRY} for {sid}")
@@ -1838,6 +1898,13 @@ async def process_account(account: dict, captcha_solver) -> dict:
                         f"New remaining: {renew_result['new_remaining']}\n\n"
                         f"{SIGNATURE}"
                     )
+                elif renew_result.get("skipped"):
+                    stats["skipped"] += 1
+                    log(f"[MAIN] Server {sid} renewal skipped: {renew_result['message']}")
+                elif "No visible Renew button" in renew_result.get("message", "") and status["is_online"]:
+                    # 服务器在线但找不到续期入口 = 暂无需续期
+                    stats["skipped"] += 1
+                    log(f"[MAIN] Server {sid} online with no Renew entry, treat as skipped (not failure)")
                 else:
                     stats["failures"] += 1
                     await send_telegram(
@@ -1847,27 +1914,9 @@ async def process_account(account: dict, captcha_solver) -> dict:
                         f"Reason: {renew_result['message']}\n\n"
                         f"{SIGNATURE}"
                     )
-            elif status["remaining_hours"] >= 0:
+            else:
                 stats["skipped"] += 1
                 log(f"[MAIN] Server {sid} skipped ({fmt_hours(status['remaining_hours'])} remaining)")
-            else:
-                log(f"[MAIN] Server {sid} remaining time unknown, attempting renewal anyway")
-                for attempt in range(1, MAX_RENEW_RETRY + 1):
-                    renew_result = await renewer.renew_server(sid)
-                    if renew_result["success"]:
-                        break
-                    if attempt < MAX_RENEW_RETRY:
-                        log(f"[MAIN] Renew retry {attempt}/{MAX_RENEW_RETRY} for {sid}")
-                        await asyncio.sleep(5 * attempt)
-
-                if renew_result["success"]:
-                    stats["renewals"] += 1
-                elif "No visible Renew button" in renew_result.get("message", "") and status["is_online"]:
-                    # 服务器在线但找不到续期入口 = 暂无需续期
-                    stats["skipped"] += 1
-                    log(f"[MAIN] Server {sid} online with no Renew entry, treat as skipped (not failure)")
-                else:
-                    stats["failures"] += 1
 
             await asyncio.sleep(random.uniform(1, 3))
 
